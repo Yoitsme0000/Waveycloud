@@ -96,7 +96,43 @@ jobs:
             console.log("APPS: " + apps.map((a) => a.id).join(", "));
           '
 
+      # Everything the stream step needs that does not depend on Android
+      # (the web client, scrcpy + ffmpeg, cloudflared, and the tunnel itself)
+      # starts here and runs while the phone boots, instead of one after the
+      # other at the end. The stream step waits for each piece and falls back
+      # to doing it itself if a piece is missing, so nothing here can cost the
+      # phone. A quick-tunnel name also needs a minute or more before it
+      # answers; opening it now means it is ready by the time it is needed.
+      - name: Start background downloads
+        run: |
+          mkdir -p /tmp/pre
+          setsid nohup bash -c '
+            for attempt in 1 2 3; do
+              git clone --depth 1 https://github.com/NetrisTV/ws-scrcpy.git client && break
+              rm -rf client; sleep 10
+            done
+            [ -f client/package.json ] && ( cd client && npm install --no-audit --no-fund )
+            touch /tmp/pre/ws.done
+          ' > /tmp/pre/ws.log 2>&1 < /dev/null &
+          setsid nohup bash -c '
+            for _ in $(seq 1 300); do [ -f /tmp/pre/kernel.done ] && break; sleep 1; done
+            sudo apt-get update -qq || true
+            sudo apt-get install -y -qq scrcpy ffmpeg || true
+            touch /tmp/pre/apt.done
+          ' > /tmp/pre/apt.log 2>&1 < /dev/null &
+          setsid nohup bash -c '
+            curl -fL --retry 3 --retry-delay 5 --retry-all-errors -o /tmp/pre/cloudflared \
+              https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-arm64 \
+              && chmod +x /tmp/pre/cloudflared
+            touch /tmp/pre/cf.done
+            [ -x /tmp/pre/cloudflared ] || exit 0
+            echo $$ > /tmp/pre/tunnel.pid
+            exec /tmp/pre/cloudflared tunnel --protocol http2 --url http://127.0.0.1:8000 --no-autoupdate
+          ' > /tmp/pre/tunnel.log 2>&1 < /dev/null &
+          echo "BACKGROUND: web client, sound tools and tunnel started"
+
       - name: Android kernel modules + adb
+        timeout-minutes: 6
         run: |
           set +e
           echo "kernel: $(uname -r)"
@@ -123,8 +159,10 @@ jobs:
           echo "--- binderfs ---"
           ls -l /dev/binderfs
           grep -i binder /proc/filesystems
+          touch /tmp/pre/kernel.done
 
       - name: Start redroid
+        timeout-minutes: 8
         run: |
           sudo service docker start || true
           docker info >/dev/null
@@ -392,6 +430,7 @@ jobs:
           adb -s localhost:5555 shell dumpsys input 2>/dev/null | grep -m1 -i SurfaceOrientation || true
 
       - name: Install apps
+        timeout-minutes: 12
         run: |
           set -u
           mkdir -p /tmp/apps
@@ -738,14 +777,22 @@ jobs:
             && echo "KEY INPUT: motionevent supported" \
             || echo "KEY INPUT: motionevent missing - WASD will not move"
 
+          wait_pre() {   # $1 = piece, $2 = longest wait in seconds
+            for _ in $(seq 1 "$2"); do [ -f "/tmp/pre/$1.done" ] && return 0; sleep 1; done
+            echo "BACKGROUND: $1 not done after $2s - doing it here"
+          }
+          wait_pre ws 300
           # A single network hiccup here would abort before the tunnel, so retry
           # instead of hoping: a failed clone is a visitor with no phone at all.
-          for attempt in 1 2 3; do
-            git clone --depth 1 https://github.com/NetrisTV/ws-scrcpy.git client && break
-            echo "ws-scrcpy clone attempt $attempt failed"
+          if [ ! -f client/package.json ]; then
             rm -rf client
-            sleep 10
-          done
+            for attempt in 1 2 3; do
+              git clone --depth 1 https://github.com/NetrisTV/ws-scrcpy.git client && break
+              echo "ws-scrcpy clone attempt $attempt failed"
+              rm -rf client
+              sleep 10
+            done
+          fi
           # ws-scrcpy's defaults are bad in two ways: the WebCodecs player --
           # the one the page auto-opens -- asks for 0.5 Mbps / 24fps inside a
           # 480x480 bound, so the encoder downsamples the device screen and then
@@ -855,6 +902,7 @@ jobs:
           # an <audio> tag from the same link as the picture. This whole block
           # is optional: if scrcpy cannot be installed or the phone sends no
           # audio, the stream still works and only the sound is missing.
+          wait_pre apt 300
           if ! command -v scrcpy >/dev/null 2>&1 || ! command -v ffmpeg >/dev/null 2>&1; then
             sudo apt-get update -qq || true
             sudo apt-get install -y -qq scrcpy ffmpeg || true
@@ -887,8 +935,8 @@ jobs:
 
           # Does the phone really send sound? Ask for the stream and count the
           # bytes. A silent phone is then visible in the log instead of being
-          # discovered by the visitor.
-          if curl -fsS http://127.0.0.1:8003/health >/dev/null 2>&1; then
+          # discovered by the visitor. It runs beside the tunnel, not before it.
+          ( if curl -fsS http://127.0.0.1:8003/health >/dev/null 2>&1; then
             PROBE=/tmp/audio-probe.mp3
             : > "$PROBE"
             curl -fsS --max-time 25 http://127.0.0.1:8003/audio.mp3 >> "$PROBE" 2>/dev/null || true
@@ -902,10 +950,15 @@ jobs:
             fi
           else
             echo "AUDIO: the sound server is not up on 8003 - picture only"
-          fi
+          fi ) &
 
-          curl -fL --retry 3 --retry-delay 5 --retry-all-errors -o cloudflared \
-            https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-arm64
+          wait_pre cf 120
+          if [ -x /tmp/pre/cloudflared ]; then
+            cp /tmp/pre/cloudflared cloudflared
+          else
+            curl -fL --retry 3 --retry-delay 5 --retry-all-errors -o cloudflared \
+              https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-arm64
+          fi
           chmod +x cloudflared
           # http2 = plain TCP 443. School/guest wifi often blocks the UDP that
           # cloudflared's default QUIC transport needs, which shows up as stutter.
@@ -984,7 +1037,24 @@ jobs:
           set +x
           # One tunnel on 8000 reaches both the stream and the key bridge (via
           # the proxy), so there is no second tunnel to fail.
-          URL=$(quick_tunnel 8000 /tmp/tunnel.log)
+          # The tunnel opened while Android booted is used if it got a name;
+          # otherwise it is closed and the usual tries and fallbacks run.
+          URL=""
+          PRE_PID=$(cat /tmp/pre/tunnel.pid 2>/dev/null || true)
+          if [ -n "$PRE_PID" ] && kill -0 "$PRE_PID" 2>/dev/null; then
+            for _ in 1 2 3 4 5 6; do
+              URL=$(grep -Eo "$TUNNEL_RE" /tmp/pre/tunnel.log | head -n 1 || true)
+              [ -n "$URL" ] && break
+              grep -qE '429|Tunnelstore request failed' /tmp/pre/tunnel.log && break
+              sleep 5
+            done
+            if [ -n "$URL" ]; then
+              echo "TUNNEL: using the tunnel opened during boot"
+            else
+              kill "$PRE_PID" 2>/dev/null || true
+            fi
+          fi
+          [ -n "$URL" ] || URL=$(quick_tunnel 8000 /tmp/tunnel.log)
           KURL="$URL"
           if [ -n "$URL" ]; then echo "::add-mask::$URL"; fi
           if [ -z "$URL" ]; then
