@@ -58,6 +58,12 @@ on:
         description: "Set by the wavey-cloud site: where to POST this phone's stream link"
         required: false
         default: ""
+      apps:
+        description: "Comma-separated app ids from scripts/apps.json to install and show (empty = all). Nolune sends roblox"
+        required: false
+        default: ""
+
+run-name: ${{ inputs.session && format('cloud-phone {0}', inputs.session) || 'cloud-phone' }}
 
 permissions:
   contents: read
@@ -71,8 +77,24 @@ jobs:
     env:
       SESSION_INPUT: ${{ github.event.inputs.session }}
       CALLBACK_INPUT: ${{ github.event.inputs.callback }}
+      APPS_INPUT: ${{ github.event.inputs.apps }}
     steps:
       - uses: actions/checkout@v4
+
+      # Nolune asks for Roblox only. The list is trimmed in this run's own
+      # checkout, so the repo's apps.json and every other caller keep all apps.
+      - name: Choose apps
+        run: |
+          case "$APPS_INPUT" in *[!a-z0-9,]*) echo "APPS: ignoring invalid list"; APPS_INPUT="" ;; esac
+          if [ -z "$APPS_INPUT" ]; then echo "APPS: all"; exit 0; fi
+          node -e '
+            const fs = require("fs");
+            const want = new Set(process.env.APPS_INPUT.split(",").filter(Boolean));
+            const apps = require("./scripts/apps.json").filter((a) => want.has(a.id));
+            if (!apps.length) { console.log("APPS: none of the requested ids exist - keeping all"); process.exit(0); }
+            fs.writeFileSync("scripts/apps.json", JSON.stringify(apps, null, 2));
+            console.log("APPS: " + apps.map((a) => a.id).join(", "));
+          '
 
       - name: Android kernel modules + adb
         run: |
@@ -517,6 +539,8 @@ jobs:
           adb -s localhost:5555 logcat -d 2>/dev/null | grep -iE 'block\.juggle|brawlstars|AndroidRuntime|FATAL EXCEPTION' | tail -n 25 || true
 
       - name: Install and stream
+        env:
+          NOLUNE_CALLBACK_SECRET: ${{ secrets.NOLUNE_CALLBACK_SECRET }}
         run: |
           # Fail early and loudly if the uploaded files are missing, instead of
           # producing a page with no phone behind it.
@@ -801,6 +825,20 @@ jobs:
           # one tunnel covers all of them.
           printf 'server:\n  - secure: false\n    port: 8002\n' > /tmp/ws-config.yml
 
+          # With Nolune, the phone answers only requests carrying this run's key,
+          # which only Nolune can compute, so a leaked tunnel link opens nothing.
+          PHONE_KEY=""
+          case "$SESSION_INPUT" in
+            ""|*[!A-Za-z0-9_-]*) ;;
+            *) if [ -n "$NOLUNE_CALLBACK_SECRET" ]; then
+                 PHONE_KEY=$(node -e 'process.stdout.write(require("crypto").createHmac("sha256", process.env.NOLUNE_CALLBACK_SECRET).update("phone." + process.env.SESSION_INPUT).digest("hex"))')
+                 echo "::add-mask::$PHONE_KEY"
+               fi ;;
+          esac
+          export PHONE_KEY
+          CURL_KEY=()
+          if [ -n "$PHONE_KEY" ]; then CURL_KEY=(-H "x-nolune-key: $PHONE_KEY"); echo "PHONE LOCK: on - only Nolune can open this phone"; fi
+
           set -x
           # Supervise each process: if one dies (adb hiccup, port clash), it
           # comes back instead of leaving the visitor with a dead phone.
@@ -833,7 +871,7 @@ jobs:
           sleep 4
           # Fail loudly here instead of handing the visitor a broken phone.
           for i in 1 2 3 4 5; do
-            if curl -fsS http://127.0.0.1:8000/health >/dev/null 2>&1 && curl -fsS http://127.0.0.1:8000/apps >/dev/null 2>&1; then
+            if curl -fsS ${CURL_KEY[@]+"${CURL_KEY[@]}"} http://127.0.0.1:8000/health >/dev/null 2>&1 && curl -fsS ${CURL_KEY[@]+"${CURL_KEY[@]}"} http://127.0.0.1:8000/apps >/dev/null 2>&1; then
               echo "BRIDGE HEALTH: ok (proxy + keyd responding on 8000)"
               break
             fi
@@ -841,7 +879,7 @@ jobs:
             tail -n 3 /tmp/proxy.log /tmp/keyd.log 2>/dev/null || true
             sleep 3
           done
-          if ! curl -fsS http://127.0.0.1:8000/health >/dev/null 2>&1 || ! curl -fsS http://127.0.0.1:8000/apps >/dev/null 2>&1; then
+          if ! curl -fsS ${CURL_KEY[@]+"${CURL_KEY[@]}"} http://127.0.0.1:8000/health >/dev/null 2>&1 || ! curl -fsS ${CURL_KEY[@]+"${CURL_KEY[@]}"} http://127.0.0.1:8000/apps >/dev/null 2>&1; then
             echo "BRIDGE FAILED: proxy or keyd is not responding on 8000 - see /tmp/proxy.log and /tmp/keyd.log above"
             echo "--- proxy.log ---"; tail -n 20 /tmp/proxy.log || true
             echo "--- keyd.log ---"; tail -n 20 /tmp/keyd.log || true
@@ -961,8 +999,8 @@ jobs:
           # a browser error page ("This site can't be reached") for minutes.
           TUNNEL_OK=0
           for i in $(seq 1 60); do
-            if curl -fsS --max-time 10 "$URL/health" >/dev/null 2>&1 \
-              && curl -fsS --max-time 10 "$URL/" >/dev/null 2>&1; then
+            if curl -fsS --max-time 10 ${CURL_KEY[@]+"${CURL_KEY[@]}"} "$URL/health" >/dev/null 2>&1 \
+              && curl -fsS --max-time 10 ${CURL_KEY[@]+"${CURL_KEY[@]}"} "$URL/" >/dev/null 2>&1; then
               TUNNEL_OK=1
               echo "TUNNEL: public link answers (attempt $i) - stream page and health are both reachable"
               break
@@ -1042,7 +1080,17 @@ jobs:
             echo "::add-mask::$STREAM"
             echo "::add-mask::${HOST}"
             if [ -n "$SESSION" ] && [ -n "$CALLBACK" ]; then
-              BODY=$(printf '{"id":"%s","url":"%s"}' "$SESSION" "$STREAM")
+              # With NOLUNE_CALLBACK_SECRET set, the link is signed so the site
+              # can tell this run's callback from a forged one.
+              BODY=$(SESSION="$SESSION" STREAM="$STREAM" TS="$(date +%s)" node -e '
+                const { SESSION, STREAM, TS, NOLUNE_CALLBACK_SECRET: key } = process.env;
+                const out = { id: SESSION, url: STREAM };
+                if (key) {
+                  out.ts = Number(TS);
+                  out.sig = require("crypto").createHmac("sha256", key).update(SESSION + "." + TS + "." + STREAM).digest("hex");
+                }
+                process.stdout.write(JSON.stringify(out));
+              ')
               for i in 1 2 3 4 5 6 7 8; do
                 if curl -fsS -m 120 -X POST "$CALLBACK" -H 'content-type: application/json' -H 'accept: application/json' --data "$BODY"; then
                   echo "WAVEY: phone handed to the site"

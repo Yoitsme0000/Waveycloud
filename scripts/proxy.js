@@ -11,6 +11,18 @@
 // bridge is reachable whenever the stream is.
 const http = require('http');
 const net = require('net');
+const crypto = require('crypto');
+
+// Set by the workflow when Nolune started this phone: every request must
+// carry it, so the tunnel link alone opens nothing.
+const PHONE_KEY = process.env.PHONE_KEY || '';
+
+function allowed(req) {
+  if (!PHONE_KEY) return true;
+  const got = Buffer.from(String(req.headers['x-nolune-key'] || ''));
+  const want = Buffer.from(PHONE_KEY);
+  return got.length === want.length && crypto.timingSafeEqual(got, want);
+}
 
 const KEYD_PORT = 8001;
 const WSSCRCPY_PORT = 8002;
@@ -55,6 +67,10 @@ function proxyUpgrade(req, socket, head, port) {
 }
 
 const server = http.createServer((req, res) => {
+  if (!allowed(req)) {
+    res.statusCode = 403;
+    return res.end();
+  }
   let pathname = '/';
   try { pathname = new URL(req.url, 'http://localhost').pathname; } catch {}
   if (pathname === '/health') {
@@ -64,6 +80,9 @@ const server = http.createServer((req, res) => {
   const port = isBridgePath(pathname) ? KEYD_PORT : (isAudioPath(pathname) ? AUDIO_PORT : WSSCRCPY_PORT);
   proxyHttp(req, res, port);
 });
-server.on('upgrade', (req, socket, head) => proxyUpgrade(req, socket, head, WSSCRCPY_PORT));
+server.on('upgrade', (req, socket, head) => {
+  if (!allowed(req)) return socket.destroy();
+  proxyUpgrade(req, socket, head, WSSCRCPY_PORT);
+});
 server.listen(8000, '0.0.0.0', () => console.log('proxy listening on 8000 (bridge + stream)'));
 server.on('error', (e) => { console.error('proxy failed to bind:', e.message); process.exit(1); });
