@@ -978,21 +978,24 @@ jobs:
           fi
           quick_tunnel() {   # $1 = local port, $2 = log file -> prints the URL
             : > "$2"
-            for attempt in 1 2 3; do
-              ./cloudflared tunnel --protocol http2 --url "http://127.0.0.1:$1" \
-                --no-autoupdate > "$2" 2>&1 &
-              CF_PID=$!
-              for _ in 1 2 3 4 5 6 7 8; do
-                sleep 5
-                if grep -Eo "$TUNNEL_RE" "$2" | head -n 1 | grep .; then
-                  return 0
-                fi
-                grep -qE '429|Tunnelstore request failed' "$2" && break
+            # SKIP_CF=1 goes straight to the fallbacks (Cloudflare gave a dead link).
+            if [ -z "${SKIP_CF:-}" ]; then
+              for attempt in 1 2 3; do
+                ./cloudflared tunnel --protocol http2 --url "http://127.0.0.1:$1" \
+                  --no-autoupdate > "$2" 2>&1 &
+                CF_PID=$!
+                for _ in 1 2 3 4 5 6 7 8; do
+                  sleep 5
+                  if grep -Eo "$TUNNEL_RE" "$2" | head -n 1 | grep .; then
+                    return 0
+                  fi
+                  grep -qE '429|Tunnelstore request failed' "$2" && break
+                done
+                kill "$CF_PID" 2>/dev/null || true
+                echo "cloudflared attempt $attempt gave no URL for port $1" >&2
+                sleep 10
               done
-              kill "$CF_PID" 2>/dev/null || true
-              echo "cloudflared attempt $attempt gave no URL for port $1" >&2
-              sleep 10
-            done
+            fi
             # Fallback 1: srv.us -- free SSH tunnel, no account, no card, no
             # hour-long cap, TLS terminated for us. The name it hands out is
             # derived from the throwaway key made above, so it is unguessable.
@@ -1083,46 +1086,45 @@ jobs:
             done
             return 1
           }
-          TUNNEL_OK=0
-          # The tunnel opened during boot gets one minute. If it does not
-          # answer by then it is closed and a fresh one is opened the usual
-          # way, so the early start can never cost more than that minute.
-          if [ -n "$PRE_USED" ]; then
-            for i in $(seq 1 12); do
+          try_link() {   # $1 = attempts, 5 s apart
+            for i in $(seq 1 "$1"); do
               if link_answers; then
-                TUNNEL_OK=1
                 echo "TUNNEL: public link answers (attempt $i) - stream page and health are both reachable"
-                break
-              fi
-              echo "TUNNEL: early link not answering yet (attempt $i) - waiting"
-              sleep 5
-            done
-            if [ "$TUNNEL_OK" != "1" ]; then
-              echo "TUNNEL: the tunnel opened during boot does not answer - opening a new one"
-              sed -E 's#https?://[^[:space:]"<>]+#<link hidden>#g' /tmp/pre/tunnel.log 2>/dev/null | tail -n 15 || true
-              kill "$PRE_PID" 2>/dev/null || true
-              URL=$(quick_tunnel 8000 /tmp/tunnel.log)
-              KURL="$URL"
-              if [ -n "$URL" ]; then echo "::add-mask::$URL"; fi
-              if [ -z "$URL" ]; then
-                echo "TUNNEL FAILED: no public URL from cloudflared, localhost.run or pinggy"
-                sed -E 's#https?://[^[:space:]"<>]+#<link hidden>#g' /tmp/tunnel.log 2>/dev/null | tail -n 20 || true
-                exit 1
-              fi
-              URL="${URL%/}"
-            fi
-          fi
-          if [ "$TUNNEL_OK" != "1" ]; then
-            for i in $(seq 1 60); do
-              if link_answers; then
-                TUNNEL_OK=1
-                echo "TUNNEL: public link answers (attempt $i) - stream page and health are both reachable"
-                break
+                return 0
               fi
               echo "TUNNEL: public link not ready yet (attempt $i) - waiting"
               sleep 5
             done
-          fi
+            return 1
+          }
+          TUNNEL_OK=0
+          case "$URL" in
+            *.trycloudflare.com)
+              # Cloudflare's free links sometimes take minutes to get a working
+              # name, or never do. Give one 45 seconds, then switch to srv.us,
+              # whose link answers within seconds.
+              if try_link 9; then
+                TUNNEL_OK=1
+              else
+                echo "TUNNEL: Cloudflare's link does not answer - switching to srv.us"
+                cat /tmp/pre/tunnel.log /tmp/tunnel.log 2>/dev/null \
+                  | sed -E 's#https?://[^[:space:]"<>]+#<link hidden>#g' | grep -E 'ERR|WRN|Registered' | tail -n 10 || true
+                [ -n "$PRE_PID" ] && kill "$PRE_PID" 2>/dev/null || true
+                pkill -f 'cloudflared tunnel' 2>/dev/null || true
+                URL=$(SKIP_CF=1 quick_tunnel 8000 /tmp/tunnel.log)
+                KURL="$URL"
+                if [ -n "$URL" ]; then echo "::add-mask::$URL"; fi
+                if [ -z "$URL" ]; then
+                  echo "TUNNEL FAILED: no public URL from srv.us or pinggy either"
+                  sed -E 's#https?://[^[:space:]"<>]+#<link hidden>#g' /tmp/tunnel.log 2>/dev/null | tail -n 20 || true
+                  exit 1
+                fi
+                URL="${URL%/}"
+                if try_link 48; then TUNNEL_OK=1; fi
+              fi ;;
+            *)
+              if try_link 60; then TUNNEL_OK=1; fi ;;
+          esac
           if [ "$TUNNEL_OK" != "1" ]; then
             echo "TUNNEL FAILED: the public link did not answer after 5 minutes"
             exit 1
