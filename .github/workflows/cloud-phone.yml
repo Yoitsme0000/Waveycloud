@@ -1040,6 +1040,7 @@ jobs:
           # The tunnel opened while Android booted is used if it got a name;
           # otherwise it is closed and the usual tries and fallbacks run.
           URL=""
+          PRE_USED=""
           PRE_PID=$(cat /tmp/pre/tunnel.pid 2>/dev/null || true)
           if [ -n "$PRE_PID" ] && kill -0 "$PRE_PID" 2>/dev/null; then
             for _ in 1 2 3 4 5 6; do
@@ -1050,6 +1051,7 @@ jobs:
             done
             if [ -n "$URL" ]; then
               echo "TUNNEL: using the tunnel opened during boot"
+              PRE_USED=1
             else
               kill "$PRE_PID" 2>/dev/null || true
             fi
@@ -1067,17 +1069,60 @@ jobs:
           # prints it: DNS and the Cloudflare edge need a while. Hand the link
           # to the site only after it really answers, or "Open my phone" opens
           # a browser error page ("This site can't be reached") for minutes.
+          # The runner remembers a "no such name" answer for a while, so a link
+          # looked up a moment too early can stay unreachable from here long
+          # after it works everywhere else. Ask Cloudflare's DNS directly too.
+          link_answers() {
+            local how
+            for how in "" "--doh-url https://1.1.1.1/dns-query"; do
+              # shellcheck disable=SC2086
+              if curl -fsS --max-time 10 $how ${CURL_KEY[@]+"${CURL_KEY[@]}"} "$URL/health" >/dev/null 2>&1 \
+                && curl -fsS --max-time 10 $how ${CURL_KEY[@]+"${CURL_KEY[@]}"} "$URL/" >/dev/null 2>&1; then
+                return 0
+              fi
+            done
+            return 1
+          }
           TUNNEL_OK=0
-          for i in $(seq 1 60); do
-            if curl -fsS --max-time 10 ${CURL_KEY[@]+"${CURL_KEY[@]}"} "$URL/health" >/dev/null 2>&1 \
-              && curl -fsS --max-time 10 ${CURL_KEY[@]+"${CURL_KEY[@]}"} "$URL/" >/dev/null 2>&1; then
-              TUNNEL_OK=1
-              echo "TUNNEL: public link answers (attempt $i) - stream page and health are both reachable"
-              break
+          # The tunnel opened during boot gets one minute. If it does not
+          # answer by then it is closed and a fresh one is opened the usual
+          # way, so the early start can never cost more than that minute.
+          if [ -n "$PRE_USED" ]; then
+            for i in $(seq 1 12); do
+              if link_answers; then
+                TUNNEL_OK=1
+                echo "TUNNEL: public link answers (attempt $i) - stream page and health are both reachable"
+                break
+              fi
+              echo "TUNNEL: early link not answering yet (attempt $i) - waiting"
+              sleep 5
+            done
+            if [ "$TUNNEL_OK" != "1" ]; then
+              echo "TUNNEL: the tunnel opened during boot does not answer - opening a new one"
+              sed -E 's#https?://[^[:space:]"<>]+#<link hidden>#g' /tmp/pre/tunnel.log 2>/dev/null | tail -n 15 || true
+              kill "$PRE_PID" 2>/dev/null || true
+              URL=$(quick_tunnel 8000 /tmp/tunnel.log)
+              KURL="$URL"
+              if [ -n "$URL" ]; then echo "::add-mask::$URL"; fi
+              if [ -z "$URL" ]; then
+                echo "TUNNEL FAILED: no public URL from cloudflared, localhost.run or pinggy"
+                sed -E 's#https?://[^[:space:]"<>]+#<link hidden>#g' /tmp/tunnel.log 2>/dev/null | tail -n 20 || true
+                exit 1
+              fi
+              URL="${URL%/}"
             fi
-            echo "TUNNEL: public link not ready yet (attempt $i) - waiting"
-            sleep 5
-          done
+          fi
+          if [ "$TUNNEL_OK" != "1" ]; then
+            for i in $(seq 1 60); do
+              if link_answers; then
+                TUNNEL_OK=1
+                echo "TUNNEL: public link answers (attempt $i) - stream page and health are both reachable"
+                break
+              fi
+              echo "TUNNEL: public link not ready yet (attempt $i) - waiting"
+              sleep 5
+            done
+          fi
           if [ "$TUNNEL_OK" != "1" ]; then
             echo "TUNNEL FAILED: the public link did not answer after 5 minutes"
             exit 1
