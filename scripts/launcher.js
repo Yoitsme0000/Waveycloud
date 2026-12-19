@@ -264,7 +264,7 @@
       grid.appendChild(tile);
     });
     box.appendChild(grid);
-    box.appendChild(make('div', 'wx-foot', 'Dm me on discord if you have any game suggestions'));
+    box.appendChild(make('div', 'wx-foot', 'Make a suggestion in the discord'));
 
     var x = make('button', 'wx-x', 'Back to phone');
     x.type = 'button';

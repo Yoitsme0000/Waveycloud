@@ -18,7 +18,9 @@
     "name": "Chrome",
     "package": "com.android.chrome",
     "tagline": "Browse the web",
-    "color": "#2b2f36",
+    "color": "#ffffff",
+    "icon": "chrome.svg",
+    "iconPad": "10px",
     "minBytes": 50000000,
     "download": [
       "https://d.apkpure.com/b/XAPK/com.android.chrome?version=latest",

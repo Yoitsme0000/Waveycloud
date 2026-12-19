@@ -603,7 +603,7 @@ jobs:
             const logo = (file) => {
               try {
                 const buf = fs.readFileSync("scripts/icons/" + file);
-                const mime = /\.jpe?g$/i.test(file) ? "image/jpeg" : "image/png";
+                const mime = /\.jpe?g$/i.test(file) ? "image/jpeg" : /\.svg$/i.test(file) ? "image/svg+xml" : "image/png";
                 return "data:" + mime + ";base64," + buf.toString("base64");
               } catch (e) {
                 return "";
