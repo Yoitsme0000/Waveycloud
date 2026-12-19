@@ -30,7 +30,8 @@ const AUDIO_PORT = 8003;
 
 function isBridgePath(pathname) {
   return pathname === '/k' || pathname === '/typing' || pathname === '/apps' ||
-    pathname === '/launch' || pathname === '/state' || pathname === '/health' || pathname === '/end';
+    pathname === '/launch' || pathname === '/state' || pathname === '/health' || pathname === '/end' ||
+    pathname === '/dark';
 }
 
 // The phone's sound rides the same tunnel as the picture: the page asks this

@@ -14,6 +14,18 @@
     ]
   },
   {
+    "id": "chrome",
+    "name": "Chrome",
+    "package": "com.android.chrome",
+    "tagline": "Browse the web",
+    "color": "#2b2f36",
+    "minBytes": 50000000,
+    "download": [
+      "https://d.apkpure.com/b/XAPK/com.android.chrome?version=latest",
+      "https://d.apkpure.net/b/XAPK/com.android.chrome?version=latest"
+    ]
+  },
+  {
     "id": "blockblast",
     "name": "Block Blast",
     "package": "com.block.juggle",

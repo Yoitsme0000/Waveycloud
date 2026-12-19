@@ -287,6 +287,37 @@ function startApp(pkg, done) {
   });
 }
 
+/* ------------------------------------------------------------ dark mode */
+// One switch for the whole phone: Android's own dark theme, forced dark for
+// apps that have none, and Chrome darkening web pages. Chrome reads its flags
+// from this file at start (redroid is a debug build, so it is honoured); the
+// same file also skips Chrome's welcome screens.
+const CHROME_FLAGS_FILE = '/data/local/tmp/chrome-command-line';
+const CHROME_FLAGS = '_ --disable-fre --no-default-browser-check --no-first-run';
+
+exec(
+  'adb -s localhost:5555 shell "[ -f ' + CHROME_FLAGS_FILE + " ] || echo '" + CHROME_FLAGS + "' > " + CHROME_FLAGS_FILE + '"',
+  () => {},
+);
+
+function setDark(on, done) {
+  const flags = on ? CHROME_FLAGS + ' --enable-features=WebContentsForceDark' : CHROME_FLAGS;
+  const cmds = [
+    'cmd uimode night ' + (on ? 'yes' : 'no'),
+    'setprop debug.hwui.force_dark ' + (on ? 'true' : 'false'),
+    "echo '" + flags + "' > " + CHROME_FLAGS_FILE,
+    'chmod 644 ' + CHROME_FLAGS_FILE,
+  ].join('; ');
+  exec('adb -s localhost:5555 shell "' + cmds + '"', (err) => {
+    exec('adb -s localhost:5555 shell pidof com.android.chrome', (err2, out) => {
+      if (!err2 && String(out || '').trim()) {
+        exec('adb -s localhost:5555 shell am force-stop com.android.chrome', () => startApp('com.android.chrome', () => {}));
+      }
+      done(!err);
+    });
+  });
+}
+
 http
   .createServer((req, res) => {
     res.setHeader('Access-Control-Allow-Origin', '*');
@@ -339,6 +370,11 @@ http
         );
       }
       startApp(pkg, (ok, detail) => res.end(JSON.stringify({ ok, installed: true, detail })));
+      return;
+    } else if (u.pathname === '/dark') {
+      res.setHeader('Content-Type', 'application/json');
+      const on = u.searchParams.get('on') === '1';
+      setDark(on, (ok) => res.end(JSON.stringify({ ok, dark: on })));
       return;
     } else if (u.pathname === '/end') {
       res.setHeader('Content-Type', 'application/json');

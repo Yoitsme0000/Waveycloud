@@ -580,6 +580,7 @@ jobs:
       - name: Install and stream
         env:
           NOLUNE_CALLBACK_SECRET: ${{ secrets.NOLUNE_CALLBACK_SECRET }}
+          NOLUNE_PHONE_SSH: ${{ secrets.NOLUNE_PHONE_SSH }}
         run: |
           # Fail early and loudly if the uploaded files are missing, instead of
           # producing a page with no phone behind it.
@@ -952,6 +953,58 @@ jobs:
             echo "AUDIO: the sound server is not up on 8003 - picture only"
           fi ) &
 
+          # --- a direct line to the site -----------------------------------
+          # With Nolune, the phone does not need a public link at all: the site
+          # is the only thing that ever talks to it. So it opens an SSH
+          # connection out to the site's server and asks for one local port
+          # there, and the site reaches the phone through it - no third-party
+          # tunnel, no extra hop, no free-tier bandwidth cap. NOLUNE_PHONE_SSH
+          # holds "host port", the server's host key, then a private key that
+          # may only open such a port. Without it (or if it fails) the public
+          # tunnels below are used exactly as before.
+          DIRECT_PORT=""
+          if [ -n "$NOLUNE_PHONE_SSH" ] && [ -n "$PHONE_KEY" ]; then
+            set +x
+            mkdir -p "$HOME/.ssh" && chmod 700 "$HOME/.ssh"
+            printf '%s\n' "$NOLUNE_PHONE_SSH" | tr -d '\r' > /tmp/nl-ssh.txt
+            read -r SSH_HOST SSH_PORT < /tmp/nl-ssh.txt || true
+            case "$SSH_PORT" in ''|*[!0-9]*) SSH_PORT=22 ;; esac
+            echo "::add-mask::$SSH_HOST"
+            sed -n 2p /tmp/nl-ssh.txt | sed "s#^#[$SSH_HOST]:$SSH_PORT #" > "$HOME/.ssh/nolune_known_hosts"
+            sed -n '3,$p' /tmp/nl-ssh.txt > "$HOME/.ssh/nolune_phone"
+            chmod 600 "$HOME/.ssh/nolune_phone"
+            rm -f /tmp/nl-ssh.txt
+            nl_ssh() {   # $1 = port on the site's server
+              ssh -i "$HOME/.ssh/nolune_phone" -p "$SSH_PORT" \
+                -o UserKnownHostsFile="$HOME/.ssh/nolune_known_hosts" -o StrictHostKeyChecking=yes \
+                -o BatchMode=yes -o ExitOnForwardFailure=yes -o ConnectTimeout=15 \
+                -o ServerAliveInterval=15 -o ServerAliveCountMax=3 \
+                -N -R "127.0.0.1:$1:127.0.0.1:8000" "nlphone@$SSH_HOST"
+            }
+            for DPORT in $(shuf -i 41000-41019 | head -n 8); do
+              nl_ssh "$DPORT" > /tmp/direct.log 2>&1 &
+              SSH_PID=$!
+              sleep 6
+              if kill -0 "$SSH_PID" 2>/dev/null; then DIRECT_PORT="$DPORT"; break; fi
+              grep -qiE 'denied|verification failed|refused|timed out|no route|resolve' /tmp/direct.log && break
+            done
+            if [ -n "$DIRECT_PORT" ]; then
+              # Keep the line up: if it drops, reconnect on the same port.
+              ( while kill -0 "$SSH_PID" 2>/dev/null; do sleep 5; done
+                while true; do nl_ssh "$DIRECT_PORT" >> /tmp/direct.log 2>&1; sleep 3; done ) &
+              pkill -f 'cloudflared tunnel' 2>/dev/null || true
+              echo "DIRECT: connected straight to the site - no public tunnel"
+            else
+              echo "DIRECT: could not connect to the site - using a public tunnel instead"
+              sed -E "s#$SSH_HOST#<site>#g" /tmp/direct.log 2>/dev/null | tail -n 5 || true
+            fi
+            set -x
+          fi
+
+          if [ -n "$DIRECT_PORT" ]; then
+            URL="http://127.0.0.1:$DIRECT_PORT"
+            KURL="$URL"
+          else
           wait_pre cf 120
           if [ -x /tmp/pre/cloudflared ]; then
             cp /tmp/pre/cloudflared cloudflared
@@ -1130,6 +1183,7 @@ jobs:
             exit 1
           fi
           echo "TUNNEL: up - the link is not printed, it goes to the site only"
+          fi
 
           # Bake this run's key-tunnel address into the page, so the browser
           # knows where to send WASD. Loads with the page; nothing to click.
@@ -1182,7 +1236,11 @@ jobs:
           case "$SESSION" in *[!A-Za-z0-9_-]*|"") SESSION="" ;; esac
           case "$CALLBACK" in https://*) ;; *) CALLBACK="" ;; esac
           if [ -n "$URL" ]; then
-            HOST="${URL#https://}"
+            case "$URL" in
+              http://*) SCHEME=http; WSS=ws; HOST="${URL#http://}" ;;
+              *) SCHEME=https; WSS=wss; HOST="${URL#https://}" ;;
+            esac
+            HOST_ENC="${HOST//:/%3A}"
             # fitToScreen is deliberately NOT set: it makes the client ask the
             # phone to re-encode whenever the browser window changes size, which
             # is a visible stall, and on a narrow window it even re-encodes
@@ -1193,7 +1251,7 @@ jobs:
             # patch: ws-scrcpy parses maxFps/bitrate/iFrameInterval out of the
             # URL, so the numbers hold even if a future ws-scrcpy changes the
             # player defaults the patch rewrites.
-            STREAM="https://${HOST}/#!action=stream&udid=emulator-5554&player=webcodecs&maxFps=${FPS}&bitrate=${VIDEO_BITRATE}&iFrameInterval=1&captureKeyboard=true&ws=wss%3A%2F%2F${HOST}%2F%3Faction%3Dproxy-adb%26remote%3Dtcp%253A8886%26udid%3Demulator-5554"
+            STREAM="${SCHEME}://${HOST}/#!action=stream&udid=emulator-5554&player=webcodecs&maxFps=${FPS}&bitrate=${VIDEO_BITRATE}&iFrameInterval=1&captureKeyboard=true&ws=${WSS}%3A%2F%2F${HOST_ENC}%2F%3Faction%3Dproxy-adb%26remote%3Dtcp%253A8886%26udid%3Demulator-5554"
             echo "::add-mask::$STREAM"
             echo "::add-mask::${HOST}"
             if [ -n "$SESSION" ] && [ -n "$CALLBACK" ]; then
