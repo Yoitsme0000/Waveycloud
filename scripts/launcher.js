@@ -172,6 +172,11 @@
     if (!endPill) return;
     endPill.disabled = true;
     endPill.textContent = 'Ending…';
+    // Inside a site that holds the phone (Nolune), tell the page first so it
+    // stops the session and takes the phone off the screen at once.
+    try {
+      if (window.parent !== window) window.parent.postMessage({ nolune: 'end' }, location.origin);
+    } catch (e) {}
     fetchBridge('/end')
       .catch(function () {})
       .then(function () {

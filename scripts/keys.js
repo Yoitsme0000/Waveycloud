@@ -32,18 +32,32 @@
   // Movement keys never set this, so walking never pauses itself.
   var typedAt = 0;
   var TYPING_HOLD = 1500;
-  setInterval(function () {
-      fetch(base + '/typing', { cache: 'no-store' })
-        .then(function (r) {
-          return r.text().then(function (t) { try { return JSON.parse(t); } catch (e) { return null; } });
-        })
-        .then(function (d) {
-          var t = !!(d && d.typing);
-          if (t && !phoneTyping) releaseStick(), releaseJump();
-          phoneTyping = t;
-        })
-        .catch(function () {});
-    }, 400);
+  // When the phone stops answering (it ended, or the line dropped) the asks
+  // slow down - 0.4s, 0.8s, 1.6s ... up to 15s - instead of failing twice a
+  // second, and a 404 (the site says this phone is no longer yours) ends them.
+  var typingFails = 0;
+  function askTyping() {
+    fetch(base + '/typing', { cache: 'no-store' })
+      .then(function (r) {
+        if (r.status === 404) throw 'gone';
+        if (!r.ok) throw 'down';
+        return r.text().then(function (t) { try { return JSON.parse(t); } catch (e) { return null; } });
+      })
+      .then(function (d) {
+        typingFails = 0;
+        var t = !!(d && d.typing);
+        if (t && !phoneTyping) releaseStick(), releaseJump();
+        phoneTyping = t;
+        setTimeout(askTyping, 400);
+      })
+      .catch(function (why) {
+        if (why === 'gone') return;
+        typingFails = Math.min(typingFails + 1, 6);
+        phoneTyping = false;
+        setTimeout(askTyping, Math.min(15000, 400 * Math.pow(2, typingFails)));
+      });
+  }
+  setTimeout(askTyping, 400);
 
   // ---- 1. auto-open the stream -------------------------------------------
   var opened = false;

@@ -61,6 +61,9 @@ function harness(withCanvas, search) {
     location: { hash: '#action=stream', search: search || '' },
     setInterval: win.setInterval,
     clearInterval: win.clearInterval,
+    setTimeout() {
+      return 0;
+    },
     fetch: win.fetch,
     console,
   });
