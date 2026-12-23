@@ -54,7 +54,9 @@ function proxyHttp(req, res, port) {
 }
 
 function proxyUpgrade(req, socket, head, port) {
+  socket.setNoDelay(true);
   const upstream = net.connect(port, '127.0.0.1', () => {
+    upstream.setNoDelay(true);
     let raw = req.method + ' ' + req.url + ' HTTP/' + req.httpVersion + '\r\n';
     for (const k in req.headers) raw += k + ': ' + req.headers[k] + '\r\n';
     raw += '\r\n';
@@ -83,7 +85,9 @@ const server = http.createServer((req, res) => {
 });
 server.on('upgrade', (req, socket, head) => {
   if (!allowed(req)) return socket.destroy();
-  proxyUpgrade(req, socket, head, WSSCRCPY_PORT);
+  // /audio carries the phone's sound and the visitor's microphone.
+  const audio = String(req.url || '').split('?')[0] === '/audio';
+  proxyUpgrade(req, socket, head, audio ? AUDIO_PORT : WSSCRCPY_PORT);
 });
 server.listen(8000, '0.0.0.0', () => console.log('proxy listening on 8000 (bridge + stream)'));
 server.on('error', (e) => { console.error('proxy failed to bind:', e.message); process.exit(1); });

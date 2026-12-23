@@ -13,6 +13,8 @@
 //    with the picture instead of seconds after it.
 (function () {
   if ((location.hash || '').indexOf('action=stream') === -1) return;
+  // Nolune plays the sound itself, with its own volume and microphone controls.
+  if (window.name === 'nolune-phone') return;
   if (window.__waveySound) return;
   window.__waveySound = true;
 

@@ -97,7 +97,7 @@ jobs:
           '
 
       # Everything the stream step needs that does not depend on Android
-      # (the web client, scrcpy + ffmpeg, cloudflared, and the tunnel itself)
+      # (the web client, ffmpeg, cloudflared, and the tunnel itself)
       # starts here and runs while the phone boots, instead of one after the
       # other at the end. The stream step waits for each piece and falls back
       # to doing it itself if a piece is missing, so nothing here can cost the
@@ -117,7 +117,7 @@ jobs:
           setsid nohup bash -c '
             for _ in $(seq 1 300); do [ -f /tmp/pre/kernel.done ] && break; sleep 1; done
             sudo apt-get update -qq || true
-            sudo apt-get install -y -qq scrcpy ffmpeg || true
+            sudo apt-get install -y -qq ffmpeg || true
             touch /tmp/pre/apt.done
           ' > /tmp/pre/apt.log 2>&1 < /dev/null &
           setsid nohup bash -c '
@@ -584,7 +584,7 @@ jobs:
         run: |
           # Fail early and loudly if the uploaded files are missing, instead of
           # producing a page with no phone behind it.
-          for f in scripts/apps.json scripts/keyd.js scripts/keys.js scripts/launcher.js scripts/proxy.js scripts/audio.js scripts/sound.js; do
+          for f in scripts/apps.json scripts/keyd.js scripts/keys.js scripts/launcher.js scripts/proxy.js scripts/audio.js scripts/phone-audio.jar scripts/sound.js; do
             if [ ! -f "$f" ]; then
               echo "MISSING FILE: $f"
               echo "Upload the changed files from download/ (see download/README.txt) and re-run."
@@ -868,7 +868,6 @@ jobs:
           cp scripts/keys.js /tmp/keys.body.js
           cp scripts/launcher.js /tmp/launcher.js
           cp scripts/proxy.js /tmp/proxy.js
-          cp scripts/audio.js /tmp/audio.js
           # ws-scrcpy on 8002, keyd on 8001, the sound on 8003, proxy on 8000 -
           # one tunnel covers all of them.
           printf 'server:\n  - secure: false\n    port: 8002\n' > /tmp/ws-config.yml
@@ -897,25 +896,30 @@ jobs:
           # --- sound ------------------------------------------------------
           # ws-scrcpy sends video only (its maintainer says so: "There is no
           # audio support in ws-scrcpy"). Sound comes from a second, separate
-          # path instead: scrcpy on the runner captures the phone's audio output
-          # through redroid's r_submix HAL, ffmpeg turns it into MP3, and
-          # scripts/audio.js serves that MP3 on port 8003. The page plays it in
-          # an <audio> tag from the same link as the picture. This whole block
-          # is optional: if scrcpy cannot be installed or the phone sends no
-          # audio, the stream still works and only the sound is missing.
+          # path instead: scripts/phone-audio.jar runs inside the phone as root,
+          # records its output through redroid's r_submix HAL and gives the
+          # visitor's microphone to any app that records. scripts/audio.js talks
+          # to it over adb and serves both on port 8003 (Opus over a WebSocket,
+          # MP3 as a fallback). Ubuntu's scrcpy is 1.25, which has no audio at
+          # all, so it is not used. This whole block is optional: without it the
+          # stream still works and only the sound is missing.
           wait_pre apt 300
-          if ! command -v scrcpy >/dev/null 2>&1 || ! command -v ffmpeg >/dev/null 2>&1; then
+          if ! command -v ffmpeg >/dev/null 2>&1; then
             sudo apt-get update -qq || true
-            sudo apt-get install -y -qq scrcpy ffmpeg || true
+            sudo apt-get install -y -qq ffmpeg || true
           fi
-          if command -v scrcpy >/dev/null 2>&1; then
-            echo "AUDIO: scrcpy $(scrcpy --version 2>/dev/null | head -n1 | tr -d '\r') and ffmpeg ready"
-            # Android 11 only captures audio while the screen is unlocked.
-            adb -s localhost:5555 shell input keyevent KEYCODE_WAKEUP >/dev/null 2>&1 || true
-            adb -s localhost:5555 shell wm dismiss-keyguard >/dev/null 2>&1 || true
-            ( while true; do AUDIO_PORT=8003 ADB_SERIAL=localhost:5555 node /tmp/audio.js; echo "audio exited ($?), restarting"; sleep 3; done ) > /tmp/audio.log 2>&1 &
+          if ! adb -s localhost:5555 shell id -u 2>/dev/null | tr -d '\r' | grep -qx 0; then
+            adb -s localhost:5555 root >/dev/null 2>&1 || true
+            sleep 2
+          fi
+          echo "AUDIO: adb runs as uid $(adb -s localhost:5555 shell id -u 2>/dev/null | tr -d '\r') (the helper needs 0)"
+          if command -v ffmpeg >/dev/null 2>&1 \
+            && adb -s localhost:5555 push scripts/phone-audio.jar /data/local/tmp/phone-audio.jar >/dev/null 2>&1; then
+            # audio.js needs the ws package, which ws-scrcpy already installed.
+            cp scripts/audio.js client/audio.js
+            ( while true; do ( cd client && AUDIO_PORT=8003 ADB_SERIAL=localhost:5555 node audio.js ); echo "audio exited ($?), restarting"; sleep 3; done ) > /tmp/audio.log 2>&1 &
           else
-            echo "AUDIO OFF: scrcpy could not be installed - the phone will have no sound"
+            echo "AUDIO OFF: ffmpeg or the audio helper is missing - the phone will have no sound"
           fi
           sleep 4
           # Fail loudly here instead of handing the visitor a broken phone.
@@ -934,24 +938,17 @@ jobs:
             echo "--- keyd.log ---"; tail -n 20 /tmp/keyd.log || true
           fi
 
-          # Does the phone really send sound? Ask for the stream and count the
-          # bytes. A silent phone is then visible in the log instead of being
-          # discovered by the visitor. It runs beside the tunnel, not before it.
-          ( if curl -fsS http://127.0.0.1:8003/health >/dev/null 2>&1; then
-            PROBE=/tmp/audio-probe.mp3
-            : > "$PROBE"
-            curl -fsS --max-time 25 http://127.0.0.1:8003/audio.mp3 >> "$PROBE" 2>/dev/null || true
-            PSIZE=$(stat -c%s "$PROBE" 2>/dev/null || echo 0)
-            rm -f "$PROBE"
-            if [ "$PSIZE" -gt 4000 ]; then
-              echo "AUDIO: sound is flowing (${PSIZE} bytes of MP3 in 25s)"
-            else
-              echo "AUDIO: the phone sent no sound (${PSIZE} bytes) - picture only"
-              tail -n 25 /tmp/audio.log 2>/dev/null || true
-            fi
-          else
-            echo "AUDIO: the sound server is not up on 8003 - picture only"
-          fi ) &
+          # Is the phone's audio helper up? Written to the log so a silent phone
+          # can be told apart from a quiet one. It runs beside the tunnel.
+          ( for _ in $(seq 1 12); do
+              STATE=$(curl -fsS http://127.0.0.1:8003/health 2>/dev/null || true)
+              case "$STATE" in *'"sound":true'*'"mic":true'*) break ;; esac
+              sleep 5
+            done
+            case "$STATE" in
+              *'"sound":true'*'"mic":true'*) echo "AUDIO: sound and microphone are ready" ;;
+              *) echo "AUDIO: not fully up (${STATE:-no answer on 8003})"; tail -n 25 /tmp/audio.log 2>/dev/null || true ;;
+            esac ) &
 
           # --- a direct line to the site -----------------------------------
           # With Nolune, the phone does not need a public link at all: the site
