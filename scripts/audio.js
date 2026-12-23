@@ -15,7 +15,7 @@
 //
 // The encoders run only while somebody listens. If anything here fails, the
 // picture is untouched: this is a separate process on a separate port.
-const { spawn } = require('child_process');
+const { spawn, execFile } = require('child_process');
 const http = require('http');
 const { WebSocketServer } = require('ws');
 
@@ -45,6 +45,30 @@ function announce() {
   for (const ws of listeners) if (ws.readyState === 1) ws.send(text);
 }
 
+// ---- the phone's own volume ----------------------------------------------
+// The recording comes after Android's media volume, so a phone turned down is
+// quiet (or silent) here whatever the page's slider says. It is kept at full
+// and the page's slider does the rest. Android remembers a volume per output,
+// so this only counts once the recording is running. 15 is Android's usual top
+// step; a phone with another one names its range in the answer.
+const VOLUME = process.env.AUDIO_VOLUME_CMD
+  ? JSON.parse(process.env.AUDIO_VOLUME_CMD)
+  : ['adb', '-s', SERIAL, 'shell', 'cmd', 'media_session', 'volume'];
+let volumeBusy = false;
+
+function fullVolume(step = 15, last = false) {
+  if (volumeBusy) return;
+  volumeBusy = true;
+  execFile(VOLUME[0], [...VOLUME.slice(1), '--stream', '3', '--set', String(step), '--get'], { timeout: 10000 }, (error, out, err) => {
+    volumeBusy = false;
+    const text = `${out || ''} ${err || ''}`.trim();
+    const top = Number((/\[\d+\.\.(\d+)\]/.exec(text) || [])[1]) || step;
+    if (top !== step && !last) return fullVolume(top, true);
+    if (error || /error/i.test(text)) log('could not set the phone volume:', (text || error.message).slice(0, 200));
+    else log(`phone volume set to ${step}`);
+  });
+}
+
 // ---- the helper inside the phone -----------------------------------------
 function startHelper() {
   helperTries += 1;
@@ -72,7 +96,7 @@ function startHelper() {
       const text = raw.trim();
       if (!text) continue;
       log('phone:', text.slice(0, 300));
-      if (text === 'sound ready') { ready.sound = true; announce(); }
+      if (text === 'sound ready') { ready.sound = true; announce(); fullVolume(); setTimeout(fullVolume, 4000); }
       if (text === 'mic ready') { ready.mic = true; announce(); }
       if (text.startsWith('mic off')) { ready.mic = false; announce(); }
     }
@@ -224,6 +248,7 @@ sockets.on('connection', (ws) => {
   listeners.add(ws);
   log(`page joined (${listeners.size} now)`);
   ws.send(JSON.stringify(ready));
+  if (ready.sound) fullVolume();
   ws.on('message', (data, binary) => {
     if (!binary || !helper || !ready.mic || data.length % 2) return;
     if (!count.micBytes) log('microphone sound is arriving');

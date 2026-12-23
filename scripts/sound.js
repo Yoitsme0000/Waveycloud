@@ -14,7 +14,20 @@
 (function () {
   if ((location.hash || '').indexOf('action=stream') === -1) return;
   // Nolune plays the sound itself, with its own volume and microphone controls.
-  if (window.name === 'nolune-phone') return;
+  // The phone stays at full volume (see audio.js) and Nolune's slider is the
+  // only control, so the toolbar's volume buttons go, and the visitor's own
+  // volume keys change their computer and not the phone.
+  if (window.name === 'nolune-phone') {
+    var style = document.createElement('style');
+    style.textContent = '.control-button[title="Volume up"],.control-button[title="Volume down"]{display:none!important}';
+    (document.head || document.documentElement).appendChild(style);
+    ['keydown', 'keyup'].forEach(function (type) {
+      window.addEventListener(type, function (e) {
+        if (/^(Audio)?Volume(Up|Down|Mute)$/.test(e.code || e.key || '')) e.stopImmediatePropagation();
+      }, true);
+    });
+    return;
+  }
   if (window.__waveySound) return;
   window.__waveySound = true;
 
