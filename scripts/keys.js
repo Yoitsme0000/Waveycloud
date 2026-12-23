@@ -1,6 +1,6 @@
 // Injected into the ws-scrcpy page by the workflow.
 //
-// Does three things:
+// Does four things:
 //   1. opens the stream itself, preferring the WebCodecs player (hardware
 //      decode in Chrome = the lowest-delay path) and falling back to H264;
 //   2. turns WASD / arrows into a finger on Roblox's thumbstick, and space
@@ -8,7 +8,8 @@
 //      touch channel, so there is no extra network hop and no adb process per
 //      key press, and the two fingers are independent (move and jump at once);
 //   3. falls back to the phone-side key bridge whenever the page has no stream
-//      to touch yet.
+//      to touch yet;
+//   4. turns the mouse wheel into a two-finger pinch inside a Roblox game.
 //
 // window.__KEYURL / __DEVW / __DEVH are prepended by the workflow.
 (function () {
@@ -24,6 +25,7 @@
   // are ignored while it says yes. 400ms is the page's share of the delay; the
   // phone answers every 500ms, so the worst case is under a second.
   var phoneTyping = false;
+  var inGame = false; // a Roblox game is on the screen (see keyd.js)
   // Second, page-side guard for the same problem. The phone's answer takes up
   // to a second to arrive, and while it is stale a W press would put a finger
   // down on the on-screen keyboard - which is exactly how typing gained extra
@@ -48,6 +50,8 @@
         var t = !!(d && d.typing);
         if (t && !phoneTyping) releaseStick(), releaseJump();
         phoneTyping = t;
+        inGame = !!(d && d.game);
+        if (!inGame) endPinch();
         setTimeout(askTyping, 400);
       })
       .catch(function (why) {
@@ -182,7 +186,18 @@
     };
   }
 
+  // ws-scrcpy numbers fingers from 0 and also calls the mouse finger 0, so the
+  // first finger sent here used to BE the mouse: dragging to look around while
+  // walking threw the thumbstick's finger across the screen. A touch outside
+  // the picture takes number 0 without anything being sent to the phone, which
+  // leaves it to the mouse. It is never lifted, and repeating it is harmless.
+  var MOUSE_FINGER = 499;
+
   function fire(el, type, id, cx, cy) {
+    if (type === 'touchstart' && id !== MOUSE_FINGER) {
+      var rect = el.getBoundingClientRect();
+      fire(el, 'touchstart', MOUSE_FINGER, rect.left - 100, rect.top - 100);
+    }
     try {
       var t = new window.Touch({
         identifier: id,
@@ -321,6 +336,97 @@
     }
   }
 
+  // ---- 4. wheel: a pinch on Roblox's camera ------------------------------
+  // ws-scrcpy sends a wheel notch as a mouse event. In a Roblox game that
+  // flips the client from touch to mouse controls and back, which resets its
+  // camera; a trackpad's tiny steps each count as a full notch; and Android
+  // drops the notch altogether while a finger (the thumbstick) is down. A
+  // pinch is what the touch camera expects: it zooms smoothly and works while
+  // walking, because Roblox leaves the thumbstick's finger out of it.
+  // The fingers stay between the thumbstick's side and the jump button.
+  var PINCH_STEP = 25; // px between the fingers per notch = Roblox's own wheel step
+  var PINCH_MOST = 100; // px still to go: a hard spin stops soon after the hand does
+  var PINCH_SPEED = 9; // px per tick
+  var pinch = null;
+  var pinchLeft = 0; // px still to spread (+, zoom in) or close (-, zoom out)
+  var pinchTimer = null;
+  var pinchIdle = 0;
+  var pinchSeq = 900;
+
+  function pinchPoint(p, side) {
+    return toClient(p.el, p.w, p.h, p.w * 0.6, p.h * 0.45 + (side * p.gap) / 2);
+  }
+
+  function firePinch(type, p) {
+    var a = pinchPoint(p, -1);
+    var b = pinchPoint(p, 1);
+    fire(p.el, type, p.id, a.x, a.y);
+    fire(p.el, type, p.id + 1, b.x, b.y);
+  }
+
+  function liftPinch() {
+    if (!pinch) return;
+    var old = pinch;
+    pinch = null;
+    firePinch('touchend', old);
+  }
+
+  function endPinch() {
+    if (pinchTimer) clearInterval(pinchTimer);
+    pinchTimer = null;
+    pinchLeft = 0;
+    liftPinch();
+  }
+
+  function stepPinch() {
+    if (!pinchLeft) {
+      pinchIdle += 1;
+      if (pinchIdle > 12) endPinch();
+      return;
+    }
+    pinchIdle = 0;
+    var el = canvasEl();
+    var size = devSize();
+    if (!el || !size || (pinch && (pinch.w !== size.w || pinch.h !== size.h || pinch.el !== el))) return endPinch();
+    var least = size.h * 0.16;
+    var most = size.h * 0.56;
+    var move = Math.max(-PINCH_SPEED, Math.min(PINCH_SPEED, pinchLeft));
+    // Out of room: lift both fingers and start again from the other end.
+    if (pinch && (move > 0 ? pinch.gap + move > most : pinch.gap + move < least)) liftPinch();
+    if (!pinch) {
+      pinch = { id: pinchSeq, el: el, w: size.w, h: size.h, gap: move > 0 ? least : most };
+      pinchSeq += 2;
+      firePinch('touchstart', pinch);
+      return;
+    }
+    pinch.gap += move;
+    pinchLeft -= move;
+    if (Math.abs(pinchLeft) < 0.5) pinchLeft = 0;
+    firePinch('touchmove', pinch);
+  }
+
+  window.addEventListener(
+    'wheel',
+    function (e) {
+      if (!inGame || phoneTyping || window.__launcherOpen) return;
+      var el = canvasEl();
+      if (!el || e.target !== el || !devSize()) return;
+      e.preventDefault();
+      e.stopImmediatePropagation();
+      // The mouse is already a finger turning the camera; a pinch on top of it
+      // would be three fingers.
+      if (e.buttons) return;
+      var unit = e.deltaMode === 1 ? 1 / 3 : e.deltaMode === 2 ? 1 : 1 / 100;
+      var notches = Math.max(-2, Math.min(2, -e.deltaY * unit));
+      if (!notches) return;
+      if (pinchLeft && notches > 0 !== pinchLeft > 0) pinchLeft = 0;
+      pinchLeft = Math.max(-PINCH_MOST, Math.min(PINCH_MOST, pinchLeft + notches * PINCH_STEP));
+      if (!pinchTimer) pinchTimer = setInterval(stepPinch, 16);
+    },
+    { capture: true, passive: false },
+  );
+  window.addEventListener('mousedown', endPinch, true);
+
   // ---- keys ---------------------------------------------------------------
   window.addEventListener(
     'keydown',
@@ -370,6 +476,7 @@
     }
     releaseStick();
     releaseJump();
+    endPinch();
     stickMode = null;
   });
 })();

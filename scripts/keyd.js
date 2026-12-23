@@ -201,6 +201,57 @@ setInterval(() => {
   }
 }, 500).unref();
 
+/* ------------------------------------------------- is a Roblox game on? */
+// The page turns the mouse wheel into a pinch inside a Roblox game (see
+// keys.js), but Roblox's own menus and every other app need a real scroll.
+// Roblox writes joining and leaving a game to its log; the last such line says
+// where the visitor is. No log at all counts as "in a game", because a wrong
+// guess there only costs scrolling in the menus.
+const GAME_MARK = '__game__';
+const ROBLOX = 'com.roblox.client';
+const GAME_ON = ['! Joining game', '[FLog::Network] serverId:'];
+const GAME_OFF = ['Time to disconnect replication data', 'leaveUGCGameInternal'];
+const GAME_QUERY =
+  "F=$(dumpsys window displays | grep -m1 mCurrentFocus); echo \"$F\"; case \"$F\" in *" + ROBLOX + '*) ' +
+  'L=$(find /data/data/' + ROBLOX + "/ -name '*.log' -path '*logs*' 2>/dev/null | xargs -r ls -t 2>/dev/null | head -n 1); " +
+  '[ -n "$L" ] && echo LOG && grep -F ' +
+  [...GAME_ON, ...GAME_OFF].map((text) => "-e '" + text + "'").join(' ') +
+  ' "$L" | tail -n 1 ;; esac; echo ' + GAME_MARK + '\n';
+let gameRaw = '';
+let inGame = false;
+let gameWaiting = 0;
+
+function readGame(text) {
+  if (!text.includes(ROBLOX)) return false;
+  if (!/^LOG\r?$/m.test(text)) return true;
+  return GAME_ON.some((line) => text.includes(line));
+}
+
+const gameShell = spawn('adb', ['-s', 'localhost:5555', 'shell']);
+gameShell.stderr.resume();
+gameShell.stdin.on('error', () => {});
+gameShell.on('error', () => {});
+gameShell.on('exit', () => {
+  inGame = false;
+});
+gameShell.stdout.on('data', (d) => {
+  gameRaw = (gameRaw + d).slice(-16384);
+  let at;
+  while ((at = gameRaw.indexOf(GAME_MARK)) !== -1) {
+    const now = readGame(gameRaw.slice(0, at));
+    gameRaw = gameRaw.slice(at + GAME_MARK.length);
+    gameWaiting = 0;
+    if (now !== inGame) console.log('wheel: ' + (now ? 'zooms the Roblox camera' : 'scrolls'));
+    inGame = now;
+  }
+});
+setInterval(() => {
+  // One question at a time: a slow phone must not collect a queue of them.
+  if (gameWaiting && Date.now() - gameWaiting < 15000) return;
+  gameWaiting = Date.now();
+  gameShell.stdin.write(GAME_QUERY);
+}, 1500).unref();
+
 /* ------------------------------------------------------------ app launching */
 let installed = null;
 
@@ -343,7 +394,7 @@ http
       }
     } else if (u.pathname === '/typing') {
       res.setHeader('Content-Type', 'application/json');
-      return res.end(JSON.stringify({ typing: imeVisible, samples: imeSamples, seen: imeSeen }));
+      return res.end(JSON.stringify({ typing: imeVisible, game: inGame, samples: imeSamples, seen: imeSeen }));
     } else if (u.pathname === '/apps') {
       res.setHeader('Content-Type', 'application/json');
       return res.end(
@@ -395,6 +446,7 @@ http
           held: Object.keys(held),
           touching,
           typing: imeVisible,
+          game: inGame,
           imeSamples,
           imeSeen,
           installed: installed ? [...installed] : null,
