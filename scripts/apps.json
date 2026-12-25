@@ -28,6 +28,20 @@
     ]
   },
   {
+    "id": "youtube",
+    "name": "YouTube",
+    "package": "org.schabi.newpipe",
+    "tagline": "With NewPipe, no account",
+    "color": "#ffffff",
+    "icon": "youtube.svg",
+    "iconPad": "10px",
+    "minBytes": 5000000,
+    "download": [
+      "fdroid:org.schabi.newpipe",
+      "https://f-droid.org/repo/org.schabi.newpipe_1017.apk"
+    ]
+  },
+  {
     "id": "blockblast",
     "name": "Block Blast",
     "package": "com.block.juggle",

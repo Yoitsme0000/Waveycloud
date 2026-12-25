@@ -59,7 +59,7 @@ on:
         required: false
         default: ""
       apps:
-        description: "Comma-separated app ids from scripts/apps.json to install and show (empty = all). Nolune sends roblox"
+        description: "Comma-separated app ids from scripts/apps.json to install and show (empty = all). Nolune sends roblox,chrome,youtube"
         required: false
         default: ""
 
@@ -573,9 +573,9 @@ jobs:
           fi
 
           echo "--- apps the phone reports ---"
-          adb -s localhost:5555 shell pm list packages 2>/dev/null | grep -E 'roblox|epicgames|block\.juggle|brawlstars' || true
+          adb -s localhost:5555 shell pm list packages 2>/dev/null | grep -E 'roblox|android\.chrome|newpipe|epicgames|block\.juggle|brawlstars' || true
           echo "--- recent game logcat (crash hints) ---"
-          adb -s localhost:5555 logcat -d 2>/dev/null | grep -iE 'block\.juggle|brawlstars|AndroidRuntime|FATAL EXCEPTION' | tail -n 25 || true
+          adb -s localhost:5555 logcat -d 2>/dev/null | grep -iE 'block\.juggle|brawlstars|newpipe|AndroidRuntime|FATAL EXCEPTION' | tail -n 25 || true
 
       - name: Install and stream
         env:

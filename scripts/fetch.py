@@ -7,9 +7,24 @@ answers that check the way a browser does, so the same URL returns the APK.
 If cloudscraper is not installed this falls back to a plain urllib download,
 which is enough for hosts that do not use the check (Aptoide, F-Droid).
 
+"fdroid:<package>" means the version F-Droid currently suggests for that package,
+for apps that stop working when they fall behind (NewPipe).
+
 Usage: python3 fetch.py <url> <output file>
 """
+import json
 import sys
+import urllib.request
+
+
+def fdroid_url(package):
+    req = urllib.request.Request(
+        "https://f-droid.org/api/v1/packages/" + package,
+        headers={"User-Agent": "Mozilla/5.0"},
+    )
+    with urllib.request.urlopen(req, timeout=30) as r:
+        code = int(json.load(r)["suggestedVersionCode"])
+    return "https://f-droid.org/repo/%s_%d.apk" % (package, code)
 
 
 def main():
@@ -17,6 +32,8 @@ def main():
         print("usage: fetch.py <url> <output file>", file=sys.stderr)
         return 2
     url, out = sys.argv[1], sys.argv[2]
+    if url.startswith("fdroid:"):
+        url = fdroid_url(url[len("fdroid:"):])
     try:
         import cloudscraper
 
@@ -32,8 +49,6 @@ def main():
                     if chunk:
                         f.write(chunk)
     except ImportError:
-        import urllib.request
-
         req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
         with urllib.request.urlopen(req, timeout=120) as r, open(out, "wb") as f:
             while True:
